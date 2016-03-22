@@ -42,12 +42,18 @@
 const p256_int SECP256r1_n =  // curve order
   {{0xfc632551, 0xf3b9cac2, 0xa7179e84, 0xbce6faad, -1, -1, 0, -1}};
 
+static const p256_int SECP256r1_nMin2 =  // curve order - 2
+  {{0xfc632551 - 2, 0xf3b9cac2, 0xa7179e84, 0xbce6faad, -1, -1, 0, -1}};
+
 const p256_int SECP256r1_p =  // curve field size
   {{-1, -1, -1, 0, 0, 0, 1, -1 }};
 
 const p256_int SECP256r1_b =  // curve b
   {{0x27d2604b, 0x3bce3c3e, 0xcc53b0f6, 0x651d06b0,
     0x769886bc, 0xb3ebbd55, 0xaa3a93e7, 0x5ac635d8}};
+
+static const p256_int p256_one = P256_ONE;
+
 
 void p256_init(p256_int* a) {
   memset(a, 0, sizeof(*a));
@@ -188,6 +194,7 @@ void p256_modmul(const p256_int* MOD,
 
   memcpy(c, tmp, P256_NBYTES);
 }
+
 int p256_is_odd(const p256_int* a) { return P256_DIGIT(a, 0) & 1; }
 int p256_is_even(const p256_int* a) { return !(P256_DIGIT(a, 0) & 1); }
 
@@ -287,6 +294,61 @@ int p256_add_d(const p256_int* a, p256_digit d, p256_int* b) {
   return (int)carry;
 }
 
+// if (mask) dst = src, fixed-timing style.
+static void copyConditional(const p256_int* src,
+                            p256_int* dst,
+                            int mask) {
+  int i;
+  for (i = 0; i < P256_NDIGITS; ++i) {
+    p256_digit b = P256_DIGIT(src, i) & mask;  // 0 or src[i]
+    b |= P256_DIGIT(dst, i) & ~mask;  // dst[i] or 0
+    P256_DIGIT(dst, i) = b;
+  }
+}
+
+// -1 iff (x&15) == 0, 0 otherwise.
+// Relies on arithmetic shift right behavior.
+#define ZEROtoONES(x) (((int32_t)(((x)&15)-1))>>31)
+
+// tbl[0] = tbl[idx], fixed-timing style.
+static void set0ToIdx(p256_int tbl[16], int idx) {
+  int32_t i;
+  tbl[0] = p256_one;
+  for (i = 1; i < 16; ++i) {
+    copyConditional(&tbl[i], &tbl[0], ZEROtoONES(i-idx));
+  }
+}
+
+// b = 1/a mod MOD, fixed timing, Fermat's little theorem.
+void p256_modinv(const p256_int* MOD,
+                 const p256_int* a,
+                 p256_int* b) {
+  p256_int tbl[16];
+  int i;
+
+  // tbl[i] = a**i, tbl[0] unused.
+  tbl[1] = *a;
+  for (i = 2; i < 16; ++i) {
+    p256_modmul(MOD, &tbl[i-1], 0, a, &tbl[i]);
+  }
+
+  *b = p256_one;
+  for (i = 256; i > 0; i -= 4) {
+    int32_t idx = 0;
+    p256_modmul(MOD, b, 0, b, b);
+    p256_modmul(MOD, b, 0, b, b);
+    p256_modmul(MOD, b, 0, b, b);
+    p256_modmul(MOD, b, 0, b, b);
+    idx |= p256_get_bit(&SECP256r1_nMin2, i - 1) << 3;
+    idx |= p256_get_bit(&SECP256r1_nMin2, i - 2) << 2;
+    idx |= p256_get_bit(&SECP256r1_nMin2, i - 3) << 1;
+    idx |= p256_get_bit(&SECP256r1_nMin2, i - 4) << 0;
+    set0ToIdx(tbl, idx);  // tbl[0] = tbl[idx]
+    p256_modmul(MOD, b, 0, &tbl[0], &tbl[0]);
+    copyConditional(&tbl[0], b, ~ZEROtoONES(idx));
+  }
+}
+
 // b = 1/a mod MOD, binary euclid.
 void p256_modinv_vartime(const p256_int* MOD,
                          const p256_int* a,
@@ -354,6 +416,8 @@ int p256_is_valid_point(const p256_int* x, const p256_int* y) {
   if (p256_sub(&x3, x, &x3)) p256_add(&x3, &SECP256r1_p, &x3);  // x^3 - 3x
   if (p256_add(&x3, &SECP256r1_b, &x3))  // x^3 - 3x + b
     p256_sub(&x3, &SECP256r1_p, &x3);
+  if (p256_sub(&x3, &SECP256r1_p, &x3))  // make sure 0 <= x3 < p
+    p256_add(&x3, &SECP256r1_p, &x3);
 
   return p256_cmp(&y2, &x3) == 0;
 }
@@ -368,6 +432,20 @@ void p256_from_bin(const uint8_t src[P256_NBYTES], p256_int* dst) {
         (p[1] << 16) |
         (p[2] << 8) |
         p[3];
+    p += 4;
+  }
+}
+
+void p256_to_bin(const p256_int* src, uint8_t dst[P256_NBYTES]) {
+  int i;
+  uint8_t* p = &dst[0];
+
+  for (i = P256_NDIGITS - 1; i >= 0; --i) {
+    p256_digit digit = P256_DIGIT(src, i);
+    p[0] = (uint8_t)(digit >> 24);
+    p[1] = (uint8_t)(digit >> 16);
+    p[2] = (uint8_t)(digit >> 8);
+    p[3] = (uint8_t)(digit);
     p += 4;
   }
 }
